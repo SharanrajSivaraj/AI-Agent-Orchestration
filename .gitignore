@@ -1,0 +1,35 @@
+# Project-specific virtual environments and Python bytecode.
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local configuration and credentials. Keep only the safe template in Git.
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Model weights and runtime downloads should stay outside version control.
+models/
+*.gguf
+*.safetensors
+*.bin
+
+# Logs may contain user prompts or model responses, so ignore generated logs.
+logs/*
+!logs/.gitkeep
+*.log
+
+# Common editor, operating system, test, and build artifacts.
+.DS_Store
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+*.tmp
+*.swp
