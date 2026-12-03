@@ -1,4 +1,9 @@
-"""Prompt builders for Stage 2 and Stage 3 selection and response synthesis.
+"""System prompts and prompt builders for every stage (2, 3 and 4).
+
+Stage 2 uses ``PLANNER_SYSTEM_PROMPT`` and ``FINAL_ANSWER_SYSTEM_PROMPT``;
+Stage 3 uses ``build_multi_agent_planner_prompt`` and
+``MULTI_AGENT_FINAL_SYSTEM_PROMPT``; Stage 4 uses ``build_stage4_planner_prompt``
+and the ``STAGE4_*`` prompts. ``DIRECT_ANSWER_SYSTEM_PROMPT`` is shared.
 
 Keeping instructions here makes it easy to review what the model is asked to
 decide, and keeps prompt text separate from calculator code and command-line

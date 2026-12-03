@@ -1,1 +1,1 @@
-"""Stage 2 will contain the independently executable single-agent demo."""
+"""Stage 2 executable entry point: Qwen selects and uses one calculator agent."""

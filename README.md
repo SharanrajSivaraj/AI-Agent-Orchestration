@@ -1,763 +1,480 @@
-# AI Agent Orchestration System
+# AI Agent Orchestration (Local, from Scratch)
 
-An incremental, locally hosted Python project for learning how language models, tools, specialized agents, and an orchestration engine fit together. All four stages are implemented. Stage 4 adds a registry-backed orchestrator, dependency-aware execution, structured logs, and an optional Streamlit web interface.
+A Python project that grows, one stage at a time, from a local LLM chat client into
+a **multi-agent orchestration engine**: a local Qwen model proposes a task graph,
+Python validates it, a registry routes each task to a specialised agent, an
+execution engine runs independent tasks in parallel and dependent ones in order,
+and every step is written to a structured log.
 
-## A. Project Introduction
+No agent framework is used. Every part (planner, validator, registry, router,
+scheduler, aggregator, logger) is plain Python you can read in an afternoon. The
+model runs locally through Ollama; the only third-party package is Streamlit for
+the optional web UI.
 
-### Objective and problem
+> Built for learning and experimentation, not for production. See
+> [section 10](#10-limitations) for what it does not do.
 
-A plain chatbot produces text, but it does not by itself discover capabilities, select tools, coordinate agents, track execution, or combine the results of separate tasks. This project will grow from a local Qwen connection into a custom orchestration system that can route requests to the right specialized agents and explain what happened.
+---
 
-Agent orchestration is useful when a request requires capabilities with different responsibilities, or when work must happen in parallel or in a defined sequence. The intended final system will make those decisions visible and testable instead of hiding all behavior in a single prompt.
+## Contents
 
-### Expected final capabilities
+1. [The core idea](#1-the-core-idea)
+2. [The four stages](#2-the-four-stages)
+3. [Agents and tools](#3-agents-and-tools)
+4. [Stage 4 architecture](#4-stage-4-architecture)
+5. [What happens during one request](#5-what-happens-during-one-request)
+6. [Safety checks between the model and the tools](#6-safety-checks-between-the-model-and-the-tools)
+7. [Quick start](#7-quick-start)
+8. [Using the CLI and the web UI](#8-using-the-cli-and-the-web-ui)
+9. [Project structure, tests and logs](#9-project-structure-tests-and-logs)
+10. [Limitations](#10-limitations)
+11. [Future work](#11-future-work)
 
-- A replaceable local LLM client for Qwen.
-- Independent agents with dedicated tools and structured outputs.
-- Agent registration, capability discovery, planning, and routing.
-- Sequential and concurrent execution with dependency-aware error handling.
-- Result aggregation, useful execution logs, deterministic tests, and a local browser UI.
+---
 
-## B. System Architecture
+## 1. The core idea
 
-### Planned architecture
+**The LLM proposes; Python decides.**
+
+Language models are good at turning a messy request into a list of steps, and bad
+at being trusted with execution. So in this project the model's only job in
+orchestration is to return a JSON plan. Everything after that is deterministic
+code:
+
+| Step | Done by | Can the model's mistake get through? |
+|---|---|---|
+| Split the request into tasks, pick agents, set dependencies | **Qwen** (JSON plan) | This is where mistakes happen |
+| Check the JSON, task IDs, dependency graph, cycles, plan size | Python (`task_planner.py`) | No: invalid plans are repaired once or rejected |
+| Remove invented prices and placeholder inputs | Python (`task_planner.py`) | No: such tasks are dropped with a note |
+| Map agent names to real implementations | Python (`agent_router.py` + registry) | No: unknown agents stop the run before anything executes |
+| Run tools, in parallel where possible | Python (`execution_engine.py`) | No: the model never runs code or calls a tool directly |
+| Write the final answer | Qwen, from the recorded results only (or a deterministic report) | Possible, so the prompt forbids facts absent from the results |
+
+## 2. The four stages
+
+Each stage is runnable on its own, so you can see the system grow.
+
+| Stage | What it adds | Entry point | Core code |
+|---|---|---|---|
+| **1. Local LLM** | A reusable Qwen client for Ollama's HTTP API, with connection and model checks | `stages/stage1/stage1.py` | `src/llm/qwen_client.py` |
+| **2. Single agent** | Qwen decides whether a calculator is needed and extracts the expression; a safe AST calculator computes it; Qwen phrases the answer | `stages/stage2/stage2.py` | `src/orchestrator/single_agent.py` |
+| **3. Multiple agents** | Five agents; Qwen picks a strategy (`direct`, `single`, `parallel`, `sequential`); independent agents run concurrently; dependent agents receive upstream results | `stages/stage3/stage3.py` | `src/orchestrator/multi_agent.py` |
+| **4. Orchestrator + UI** | Agent registry, validated task DAG, router, dependency-aware execution engine with time-outs and retries, result aggregator, structured JSONL logs, CLI and Streamlit UI | `stages/stage4/orchestrator.py`, `stages/stage4/ui.py` | `src/orchestrator/` (Stage 4 modules), `src/registry/`, `src/monitoring/` |
+
+Stage 3 and Stage 4 overlap on purpose: Stage 3 keeps a simple in-code agent catalog
+and executor so the jump to Stage 4's registry and engine is easy to compare.
+
+## 3. Agents and tools
+
+| Agent | Responsibility | Tool / data source | Needs network |
+|---|---|---|---|
+| `calculator` | Exact arithmetic on an expression | Restricted AST evaluator (`src/tools/calculator.py`) | No |
+| `weather` | Current conditions for a city | Open-Meteo geocoding + current weather API (no key) | Yes |
+| `research` | One relevant article: title, summary, URL | Wikipedia search + page summary REST APIs | Yes |
+| `data_analysis` | Word count, sentence count, top 5 terms | Local Python (regex + `Counter`) | No |
+| `report` | Format research (and optional analysis) into a sourced report | Upstream task results only | No |
+
+All agents share one contract (`src/agents/base_agent.py`):
+
+```python
+class Agent(ABC):
+    name: str
+    description: str
+    def run(self, task_input: dict) -> AgentResult: ...
+
+@dataclass(frozen=True)
+class AgentResult:
+    agent_name: str
+    success: bool
+    output: dict
+    error: str | None = None
+```
+
+Agents never raise for expected problems (bad input, city not found, HTTP error);
+they return `success=False` with a readable error, so the orchestrator can report
+it and carry on with independent work.
+
+**The calculator is safe by construction.** It parses the expression with Python's
+`ast` module and evaluates only numeric literals, parentheses, unary `+`/`-` and
+`+ - * / // % **`. Names, calls, attributes and everything else are rejected, and
+`eval` is never used. It also limits expression length (256 characters), syntax-tree
+size (64 nodes), exponents (±100), literal size and result magnitude (1e100).
+
+## 4. Stage 4 architecture
 
 ```mermaid
 flowchart TD
-    User[User request] --> CLI[Stage command line]
-    CLI --> LLM[Reusable local LLM client]
-    LLM --> Planner[Task planner]
-    Planner --> Registry[Agent registry]
-    Registry --> Router[Agent router]
-    Router --> Engine[Execution engine]
-    Engine --> Agents[Selected specialized agents]
-    Agents --> Tools[Restricted tools and APIs]
-    Agents --> Results[Structured results]
-    Results --> Aggregator[Result aggregator]
-    Aggregator --> LLM
-    LLM --> Final[Final user response]
+    U[User request<br/>CLI or Streamlit] --> O[Stage4Orchestrator.run]
+    O --> P[TaskPlanner<br/>Qwen proposes JSON plan]
+    P --> V{Valid DAG?}
+    V -- no, first time --> P
+    V -- still no --> F[Rule-based travel fallback<br/>or planning_error]
+    V -- yes --> S[Safety passes<br/>drop invented prices, add notes]
+    S --> R[AgentRouter<br/>names resolved via AgentRegistry]
+    R -- unknown agent --> RE[routing_error<br/>nothing executed]
+    R --> E[ExecutionEngine<br/>waves of ready tasks, max 4 in parallel,<br/>45 s time-out, 1 retry]
+    E --> A1[calculator] & A2[weather] & A3[research] & A4[data_analysis] & A5[report]
+    A1 & A2 & A3 & A4 & A5 --> G[ResultAggregator<br/>validate and count records]
+    G --> Q{Report produced?}
+    Q -- yes --> D[Deterministic report<br/>+ sources + limitations]
+    Q -- no --> L[Qwen writes the answer<br/>from records only]
+    D & L --> OUT[OrchestrationResult<br/>plan, records, counts, answer, status]
+    O -. every step .-> LOG[(logs/stage4.jsonl)]
 ```
 
-### Stage 1 architecture in place
+| Component | File | Responsibility |
+|---|---|---|
+| `QwenClient` | `src/llm/qwen_client.py` | Ollama `/api/chat` and `/api/tags`; time-outs; clear errors |
+| Prompts | `src/llm/prompts.py` | Every system prompt, in one reviewable place |
+| `AgentRegistry` | `src/registry/agent_registry.py` | Register agents with description, responsibility, capabilities and tools; look up by exact name; discover by capability or keywords |
+| Default registry | `src/registry/default_agents.py` | The five agents and their metadata |
+| `TaskPlanner` | `src/orchestrator/task_planner.py` | Ask Qwen for a plan, validate it, repair once, apply safety passes |
+| `AgentRouter` | `src/orchestrator/agent_router.py` | Resolve each task's agent through the registry; reject unknown names with suggestions |
+| `ExecutionEngine` | `src/orchestrator/execution_engine.py` | Async, dependency-aware scheduling; concurrency limit; time-outs; retries; skip on failed prerequisites |
+| `ResultAggregator` | `src/orchestrator/result_aggregator.py` | Check record consistency, count outcomes, build the final-answer payload |
+| `Stage4Orchestrator` | `src/orchestrator/stage4_orchestrator.py` | Run the lifecycle and handle every early exit |
+| Factory | `src/orchestrator/stage4_factory.py` | Wire everything with one shared client, registry and logger |
+| `StructuredLogger` | `src/monitoring/structured_logger.py` | Thread-safe JSON Lines events with basic secret redaction |
+| Data models | `src/orchestrator/models.py` | Frozen dataclasses passed between components |
 
-```mermaid
-sequenceDiagram
-    actor User
-    participant CLI as stages/stage1/stage1.py
-    participant Client as QwenClient
-    participant Ollama as Local Ollama HTTP API
-    User->>CLI: prompt
-    CLI->>Client: check_connection()
-    Client->>Ollama: GET /api/tags
-    Ollama-->>Client: local model names
-    CLI->>Client: generate(prompt)
-    Client->>Ollama: POST /api/chat (stream=false)
-    Ollama-->>Client: JSON assistant message
-    Client-->>CLI: response text
-    CLI-->>User: display response
+## 5. What happens during one request
+
+Take: *"Get the current weather in Chennai, research tourist attractions in Chennai,
+analyse that article and write a short report."*
+
+**1. Plan.** The planner sends the request and the registry's capability list to
+Qwen, which replies with something like:
+
+```json
+{"tasks": [
+  {"id": "weather",  "agent": "weather",       "input": {"city": "Chennai", "country_code": "IN"}, "depends_on": []},
+  {"id": "research", "agent": "research",      "input": {"topic": "tourist attractions in Chennai"}, "depends_on": []},
+  {"id": "analysis", "agent": "data_analysis", "input": {}, "depends_on": ["research"]},
+  {"id": "report",   "agent": "report",        "input": {}, "depends_on": ["research", "analysis"]}
+]}
 ```
 
-The `QwenClient` is the LLM boundary: stage scripts use a small Python interface rather than constructing HTTP requests themselves. The later registry, planner, router, execution engine, and aggregator will be added in their matching `src/` packages rather than placed into one large script.
+**2. Validate.** IDs are unique and safe, every dependency exists, there is no cycle,
+inputs are objects, there are at most 8 tasks. Placeholder strings such as
+`"dependencies.research.summary"` are removed from inputs. If anything fails, the
+error goes back to Qwen for **one** correction.
 
-### Stage 2 architecture in place
+**3. Route.** Each agent name is looked up in the registry. An unknown name (say
+`hotel_search`) stops the run with `routing_error` before any tool runs, and the
+answer suggests similar registered capabilities.
 
-```mermaid
-flowchart LR
-    User[User request] --> Planner[Qwen structured selection]
-    Planner -->|arithmetic needed| Agent[Calculator Agent]
-    Planner -->|general request| Direct[Qwen direct answer]
-    Agent --> Tool[Restricted arithmetic tool]
-    Tool --> Result[Structured agent result]
-    Result --> Final[Qwen grounded response]
-    Direct --> FinalUser[User response]
-    Final --> FinalUser
-```
+**4. Execute in waves.**
 
-Qwen decides whether the calculator is needed by returning a small JSON plan. The orchestrator validates that plan before invoking the agent. A successful or failed calculator result is then passed back to Qwen, whose final answer is constrained to the actual result. General requests skip the agent. Stage 2 uses synchronous execution because it has one local tool and no independent I/O to run concurrently.
+| Wave | Ready tasks | Runs |
+|---|---|---|
+| 1 | `weather`, `research` (no prerequisites) | in parallel, each in a worker thread |
+| 2 | `analysis` (needs `research`) | receives `research`'s output under `dependencies` |
+| 3 | `report` (needs `research`, `analysis`) | receives both, plus any transitive ancestors |
 
-### Stage 3 architecture in place
+If `research` failed, `analysis` would be marked **skipped** (not failed), while
+`weather` would still complete. A task is retried once only for transient errors
+(time-outs, connection problems, HTTP 429/5xx).
 
-```mermaid
-flowchart TD
-    User[User request] --> Planner[Qwen structured multi-agent plan]
-    Planner --> Validate[Validate task IDs, agents, strategy, dependencies]
-    Validate -->|single| One[One selected agent]
-    Validate -->|parallel| Ready[Ready independent agents]
-    Validate -->|sequential| Ordered[Dependency order]
-    Ready --> Tools[Weather / Wikipedia / local tools]
-    Ordered --> Tools
-    One --> Tools
-    Tools --> Results[Structured AgentResult values]
-    Results -->|dependencies| Ordered
-    Results --> Final[Qwen final response]
-    Final --> User
-```
+**5. Aggregate.** Records are checked (no duplicates, valid statuses, a successful
+record must carry a successful result) and counted.
 
-The Stage 3 coordinator has a small catalog of five agents. It validates a Qwen-generated plan, runs only its selected agents, and uses `asyncio.to_thread` to run blocking API tools concurrently when tasks are independent. For sequential work it waits for each dependency to succeed, passes the structured result to the next agent, and skips dependents after a failure.
+**6. Answer.** When the `report` agent succeeded, its text is returned **as is**, with
+source URLs, planning notes and any failed or skipped tasks listed underneath. No
+model rewrites it, so it cannot gain invented attraction names. Otherwise Qwen
+writes the answer from the JSON records, with a prompt that forbids facts not in
+them.
 
-## C. Development Environment
+**7. Status.** One of:
 
-### Mac environment inspected for Stage 1
+| Status | Meaning |
+|---|---|
+| `succeeded` | Every task succeeded (or a direct answer needed no task) |
+| `partial_failure` | Some tasks succeeded and some failed/skipped, or a planning note limited the answer |
+| `failed` | No task succeeded |
+| `planning_error` | No valid plan after the repair attempt; nothing ran |
+| `routing_error` | The plan named an unregistered agent; nothing ran |
+| `llm_error` | Ollama could not be reached during planning |
 
-- Operating system: macOS (Apple Silicon, inferred from the installed Python and uv runtime paths).
-- Python available: Python 3.15.2 system installation and Python 3.13.18 managed by uv. The project pins its supported minor series to Python 3.13 for a stable dependency baseline.
-- `uv`: installed, version 0.13.7.
-- Ollama CLI: installed, client version 0.40.16.
-- Local Ollama model metadata: `qwen3:8b` (Qwen3, 8B, Apache-2.0) and `nomic-embed-text:latest` are present under the user's Ollama model store. The project does not copy, modify, or download model weights.
-- Runtime state: the initial sandboxed inspection could not reach the Ollama API, but subsequent live checks and the user's own terminal run confirmed that Ollama is running and `qwen3:8b` responds at `http://localhost:11434`.
+## 6. Safety checks between the model and the tools
 
-### Environment and dependencies
+| Check | Where | What it prevents |
+|---|---|---|
+| JSON extraction from the first object with a `tasks` list | `_find_plan_object` | Prose or code fences around the plan breaking the run |
+| Task schema, ID pattern, max 8 tasks, known dependencies, cycle detection (DFS) | `_validate_plan`, `_ensure_acyclic` | Malformed or unbounded plans, deadlocks |
+| One repair attempt with the exact validation error | `TaskPlanner.plan` | Failing a whole request over one formatting slip |
+| Placeholder stripping (`dependencies.x`, `${x}`, `[[x]]`, `[research summary]`) | `_sanitize_input` | The model pretending a string is upstream data |
+| Calculator operands must appear in the user's request | `_remove_unsupported_calculations` | Precise-looking totals built from invented prices |
+| Notes when a budget or future-date weather is requested but no source exists | `_annotate_missing_trip_evidence`, `_attach_requested_weather_window` | Answers implying data the run never retrieved |
+| Registry lookup by exact name | `AgentRouter.route` | Calls to agents that do not exist |
+| Restricted AST calculator | `src/tools/calculator.py` | Code execution through "maths" |
+| Concurrency limit, per-agent time-out, bounded retries | `ExecutionEngine` | One slow API holding up or overloading the run |
+| Skip tasks whose prerequisites failed | `ExecutionEngine.execute` | Agents working on missing or failed input |
+| Deterministic report rendering | `_render_report_output` | The final model pass adding unsupported facts |
+| Secret redaction in logs (keys named like `token`/`password`, `Bearer ...`) | `StructuredLogger` | Credentials ending up in log files |
 
-Stage 1 uses Python's standard library only: `urllib` for HTTP, `json` for the API payload, `dataclasses` for immutable settings, and `unittest` with mocks for offline tests. No LangChain, LangGraph, or external API credentials are required. `uv` manages the project's virtual environment; use the commands below from this directory:
+## 7. Quick start
+
+**Prerequisites**
+
+- Python **3.13** (the code uses 3.12+ f-string syntax; `pyproject.toml` pins 3.13)
+- [uv](https://docs.astral.sh/uv/)
+- [Ollama](https://ollama.com/download), running, with `qwen3:8b` (about 5 GB)
+- Internet access for the weather and research agents
 
 ```bash
-uv venv --python 3.13
-uv run python --version
-```
+git clone <this repository's URL>
+cd <repository folder>
+uv sync                                             # Python 3.13 environment + Streamlit
+ollama pull qwen3:8b
 
-The project has one third-party runtime dependency: Streamlit, used only by the Stage 4 browser UI. The agent runtime and tests otherwise use the Python standard library. `uv sync` installs the declared dependency into `.venv`; no global Python packages are changed.
+uv run python -m unittest discover -s tests -v      # 71 offline tests, no model or network
+uv run streamlit run stages/stage4/ui.py --server.address 127.0.0.1
+```
 
 ### Configuration
 
-Copy `.env.example` to `.env` only if you want to change the defaults. The application reads `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, and `OLLAMA_TIMEOUT_SECONDS` directly from the process environment; it does not automatically parse `.env`, so shell exports or a future explicit dotenv dependency are needed for custom values. Defaults target the installed `qwen3:8b` through Ollama on `localhost:11434`. No authentication is expected for the local Ollama endpoint.
+Read from environment variables (the app does not load `.env` files; export them in
+your shell). `.env.example` lists them.
 
-## D. Stage-by-Stage Development
-
-### Stage 1: Local LLM integration
-
-#### Objective and functionality
-
-Create a standalone LLM client for the local Qwen runtime. The stage checks that Ollama responds and advertises the configured model, then accepts multiple interactive prompts or a single `--prompt` and displays the generated answer. Connection failures, invalid prompts, malformed responses, and timeouts are reported as understandable errors.
-
-#### Architecture and data flow
-
-The command line builds a `QwenClient`, calls `check_connection()`, then calls `generate(prompt)` for each question. The client sends JSON over HTTP to the local Ollama API. `generate` sends a user message to `/api/chat` with `stream` disabled and returns the assistant message text. This separates inference transport from the script, allowing the LLM backend to be replaced later.
-
-#### Files and folder structure
-
-```text
-ai-agent-orchestration/
-├── .env.example
-├── .gitignore
-├── README.md
-├── pyproject.toml
-├── logs/
-│   └── .gitkeep
-├── src/
-│   ├── __init__.py
-│   ├── agents/
-│   │   └── __init__.py
-│   ├── llm/
-│   │   ├── __init__.py
-│   │   └── qwen_client.py
-│   ├── tools/
-│   │   └── __init__.py
-│   ├── registry/
-│   │   └── __init__.py
-│   ├── orchestrator/
-│   │   └── __init__.py
-│   └── monitoring/
-│       └── __init__.py
-├── stages/
-│   ├── stage1/
-│   │   └── stage1.py
-│   ├── stage2/
-│   │   └── __init__.py
-│   ├── stage3/
-│   │   └── __init__.py
-│   └── stage4/
-│       └── __init__.py
-└── tests/
-    └── test_qwen_client.py
-```
-
-The empty stage folders are reserved for later approved work. `qwen_client.py` defines configuration, typed client errors, model reachability checks, JSON request/response handling, and a reusable generation method. `stage1.py` is the independent command line and supports both interactive and one-shot use. `test_qwen_client.py` substitutes fake HTTP responses so basic behavior can be checked without loading a model.
-
-#### Important Python syntax and decisions
-
-- `@dataclass(frozen=True)` defines a small configuration object whose values cannot accidentally change during a run.
-- `raise ... from exc` preserves the lower-level cause while presenting a clearer project-level error.
-- `with urlopen(...) as response` closes the HTTP response reliably, including when JSON parsing fails.
-- `timeout=...` bounds each wait for the local runtime.
-- The script's `main()` returns an exit code, and `raise SystemExit(main())` exposes failures to the shell in the normal way.
-- The interactive loop reuses one client for multiple prompts. It does not maintain chat history; each prompt is an independent request in this stage.
-- HTTP requests are constructed directly with Python's standard library to teach the underlying integration and avoid unnecessary packages.
-
-#### API and external resources
-
-- **Ollama local API** — official API reference: [Ollama API documentation](https://docs.ollama.com/api). The project uses `GET /api/tags` to list local models and `POST /api/chat` to send `{model, messages}` with `stream: false`. The integration is in `src/llm/qwen_client.py`, specifically `QwenClient.check_connection`, `QwenClient.generate`, and `_request`. It sends the selected model name and user prompt and receives JSON containing model names or an assistant message. A local server does not require an API key; the endpoint must be reachable and the selected model must already exist. Requests have a configurable timeout. There are no external API calls.
-- **Python standard library** — [urllib.request](https://docs.python.org/3/library/urllib.request.html), [dataclasses](https://docs.python.org/3/library/dataclasses.html), and [unittest.mock](https://docs.python.org/3/library/unittest.mock.html). Used for HTTP transport, configuration, and deterministic test doubles. No source code has been copied from external examples; the API shape follows the official Ollama documentation.
-
-#### Technology and framework decisions
-
-- **Qwen3 8B** is selected because its local Ollama model metadata was found on this Mac; using the existing model avoids a second download.
-- **Ollama** is the communication path because its installed CLI and local model store are present. Ollama runs the model and exposes a simple local HTTP interface; this project owns its client boundary.
-- **Python 3.13 with uv** provides a project-specific environment without changing global Python packages.
-- **No LangChain or LangGraph in Stage 1.** There is only one model request path, so a custom client is easier to inspect and teaches the API boundary directly. Framework choices can be revisited if later stages demonstrate a concrete need.
-- **Synchronous HTTP** is appropriate for this initial command-line loop. Async execution will be considered when independent agents need real concurrent I/O.
-
-#### Dependencies, commands, and expected output
-
-No third-party Python packages are introduced. From the project folder:
-
-```bash
-uv venv --python 3.13
-uv run python -m unittest discover -s tests -v
-uv run python stages/stage1/stage1.py
-uv run python stages/stage1/stage1.py --prompt "Explain what an AI agent is in two sentences."
-```
-
-When Ollama is running and the configured model is available, the script first prints `Connected to Ollama. Available models: ...`, then prints `You:` and `Qwen:` prompts in interactive mode. The one-shot mode prints a `Qwen:` answer and exits. If the runtime is down, it exits with status 1 and explains that Ollama needs to be started.
-
-#### Tests and actual results
-
-Automated tests cover model reachability, successful response parsing, repeated prompts, missing models, unreachable runtime handling, empty prompts, and incomplete response handling. These tests use mocked HTTP results and do not depend on network access or model output.
-
-The deterministic test suite was executed with Python 3.13.18: **6 tests passed**. The Stage 1 help command ran successfully. A one-shot script call connected to `qwen3:8b` and returned `Stage 1 live check passed.` The user then independently ran all six tests successfully and used the interactive script for several prompts; Qwen responded, and `Ctrl-C` exited the prompt loop cleanly. The initial sandboxed attempt could not access `localhost:11434`; rerunning the checks with local service access allowed verified actual inference.
-
-#### Problems, investigation, and solution
-
-1. **uv could not create its default cache temporary file during initial inspection.** The cache directory was outside the writable workspace. Environment inspection succeeded after directing the read-only Python discovery command to `/private/tmp/uv-cache`; no global environment was changed.
-2. **The Ollama API could not be contacted in the initial sandboxed run.** The CLI is installed and model metadata is present, but that execution environment denied access to `localhost:11434`. The client reports this as `LLMUnavailableError`. Re-running the script with access to the local service succeeded, confirming the model responds.
-
-#### Changes to earlier code, limitations, and status
-
-This was the first stage, so there was no earlier project code to change. Current limitations: prompts are stateless; there is no streaming, conversation history, retry logic, or runtime launch management. Stage status: offline tests and live Qwen inference passed, and the user approved Stage 1 before Stage 2 began.
-
-### Stage 2: Single AI agent integration
-
-#### Objective and agent selection
-
-Stage 2 introduces one independent agent and demonstrates the LLM deciding when to use it. The **Calculator Agent** was selected because it needs no credentials or network service, returns exact and easily checked results, and gives us a practical opportunity to restrict model-generated tool input safely. A weather or research agent would add external-service reliability and credentials before the core agent/tool flow has been learned.
-
-#### Architecture and data flow
-
-1. `stage2.py` initializes the shared `QwenClient`, verifies Ollama is reachable, and accepts a natural-language request.
-2. `SingleAgentOrchestrator` sends Qwen the planner system instructions and user request. It asks for JSON containing `requires_calculator` and `expression`.
-3. The orchestrator validates the JSON before invoking anything. A general request goes directly to Qwen; an arithmetic request is sent to `CalculatorAgent`.
-4. `CalculatorAgent` passes the expression to the restricted `calculate` tool and returns an `AgentResult` with either a numeric output or a clear error.
-5. The orchestrator sends that structured result and the original request back to Qwen. The final-response instructions tell Qwen to use only that result and to explain a tool failure without inventing a value.
-
-The system prompt is sent as a distinct Ollama `system` message; the user's request is sent as a `user` message. The planner's JSON is parsed before execution. If Qwen replies in natural language instead of JSON for an apparently general question, the orchestrator asks it for a direct answer. If the request appears arithmetic and planning JSON is missing or invalid, it fails closed and does not invent an answer or execute an unvalidated expression.
-
-#### Exact code call path when Stage 2 runs
-
-Running `python stages/stage2/stage2.py` starts at the bottom of `stages/stage2/stage2.py`, where the `if __name__ == "__main__"` block calls `main()`. Here is the full call chain for an arithmetic prompt:
-
-```mermaid
-sequenceDiagram
-    actor User
-    participant Script as stages/stage2/stage2.py
-    participant Client as src/llm/qwen_client.py
-    participant Flow as src/orchestrator/single_agent.py
-    participant Agent as src/agents/calculator_agent.py
-    participant Tool as src/tools/calculator.py
-    participant Ollama
-    User->>Script: enter arithmetic request
-    Script->>Script: main() creates QwenClient and CalculatorAgent
-    Script->>Client: check_connection()
-    Client->>Ollama: GET /api/tags
-    Ollama-->>Client: available model list
-    Script->>Flow: handle(user_request)
-    Flow->>Client: generate(request, PLANNER_SYSTEM_PROMPT)
-    Client->>Ollama: POST /api/chat (system + user messages)
-    Ollama-->>Client: JSON plan text
-    Flow->>Flow: _find_plan_object() and _plan() validate JSON
-    Flow->>Agent: run({"expression": ...})
-    Agent->>Tool: calculate(expression)
-    Tool-->>Agent: numeric result or CalculatorInputError
-    Agent-->>Flow: AgentResult(success, output, error)
-    Flow->>Client: generate(synthesis_prompt, FINAL_ANSWER_SYSTEM_PROMPT)
-    Client->>Ollama: POST /api/chat with structured tool result
-    Ollama-->>Client: final answer text
-    Flow-->>Script: Stage2Result
-    Script-->>User: selected agent, tool result, final answer
-```
-
-In more detail:
-
-1. **Python loads the script.** The path setup in `stage2.py` puts the project root on `sys.path`; the imports then load `CalculatorAgent`, `QwenClient`, and `SingleAgentOrchestrator`. Importing defines classes and functions but does not yet call the model.
-2. **`main()` starts the run.** `argparse` reads `--prompt` if present. `QwenClient()` calls `QwenConfig.from_environment()` to choose the local URL, model, and timeout. `client.check_connection()` calls `_request("GET", "/api/tags")` to confirm Ollama is reachable and that the configured Qwen model is listed.
-3. **The script builds the components.** `CalculatorAgent()` describes the specialized responsibility. `SingleAgentOrchestrator(llm, calculator)` stores the shared LLM client and agent. For a one-shot request, `main()` calls `_handle_one`; interactive mode calls `_handle_one` for each non-empty user entry.
-4. **`_handle_one()` starts orchestration.** It calls `orchestrator.handle(user_request)`. This is the boundary where the command-line layer hands off task logic; the CLI does not decide which agent to use.
-5. **`handle()` plans first.** It calls its private `_plan()`, which calls `llm.generate(user_request, system_prompt=PLANNER_SYSTEM_PROMPT)`. `QwenClient.generate()` builds a chat payload with separate system and user messages, then delegates HTTP work to `_request("POST", "/api/chat", request_body)`. `_request()` encodes JSON, applies the timeout, parses JSON, and translates network or response failures into `LLMError` subclasses.
-6. **The model's plan is checked.** `_find_plan_object()` scans the response for a JSON object containing `requires_calculator`. `_plan()` verifies that this field is a boolean and that a selected calculator has a non-empty expression. Invalid plans cannot invoke the tool. For a general request with a non-JSON response, the flow uses the direct-answer path; likely arithmetic requests fail closed instead.
-7. **The selected agent calls its tool.** For `requires_calculator: true`, `handle()` calls `self.calculator.run({"expression": expression})`. `CalculatorAgent.run()` calls `calculate(expression)` and catches `CalculatorInputError`. It returns an `AgentResult` either way, so normal user input errors do not crash the CLI.
-8. **The calculator evaluates only approved syntax.** `calculate()` calls `ast.parse(..., mode="eval")`, checks expression and tree size, and passes the parsed expression node to `_evaluate_node()`. `_evaluate_node()` recursively handles numeric constants and the allow-listed arithmetic operators. It rejects other AST node types instead of running Python code.
-9. **The result goes back through Qwen.** `handle()` serializes the `AgentResult` with `json.dumps()` and constructs a synthesis prompt containing the original request and the actual tool output or error. It calls `llm.generate(..., system_prompt=FINAL_ANSWER_SYSTEM_PROMPT)`. The final prompt tells Qwen to use only the agent's result.
-10. **The CLI displays the outcome.** `handle()` returns a `Stage2Result`. `_handle_one()` prints either the selected calculator and tool result/error or that no agent was selected, then prints Qwen's final response. In interactive mode, `main()` returns to `input()` for the next request.
-
-For a general question, step 6 validates `requires_calculator: false`; `handle()` skips `CalculatorAgent.run()` and calls `QwenClient.generate()` with `DIRECT_ANSWER_SYSTEM_PROMPT`. Thus the agent is not needlessly executed.
-
-#### Purpose of each Stage 2 code file
-
-| File | Main code elements | Why it exists and who calls it |
+| Variable | Default | Purpose |
 |---|---|---|
-| `stages/stage2/stage2.py` | `main()`, `_handle_one()` | User-facing entry point. It builds the client/agent/orchestrator, handles command-line or interactive input, and prints the outcome. It does not contain the planning or math implementation. |
-| `src/llm/qwen_client.py` | `QwenConfig`, `QwenClient.generate()`, `check_connection()`, `_request()` | Shared model communication. Stage 2 calls `generate()` with system instructions; it constructs Ollama messages and performs HTTP. Stage 1 keeps working because `system_prompt` is optional. |
-| `src/llm/prompts.py` | Three prompt constants | Defines planner, direct-answer, and final-answer roles in one place. The orchestrator selects which instructions accompany each LLM request. |
-| `src/orchestrator/single_agent.py` | `SingleAgentOrchestrator.handle()`, `_plan()`, `_find_plan_object()` | Coordinates model selection, plan validation, agent invocation, and final synthesis. It contains no HTTP details and does not implement arithmetic. |
-| `src/agents/base_agent.py` | `Agent`, `AgentResult` | Establishes the common agent method and result shape. The calculator agent implements `run()`; later agents can use the same return contract. |
-| `src/agents/calculator_agent.py` | `CalculatorAgent.run()` | Checks the input shape, calls the calculator tool, catches expected calculation errors, and packages success or failure as `AgentResult`. |
-| `src/tools/calculator.py` | `calculate()`, `_evaluate_node()` | Safely evaluates a restricted arithmetic expression. It is called only by the agent, keeping tool policy separate from model routing. |
-| `tests/test_qwen_client.py` | mocked HTTP client tests | Checks model listing, response parsing, multiple requests, errors, and system-message placement without requiring Ollama. |
-| `tests/test_calculator_agent.py` | calculator and agent tests | Checks arithmetic, limits, unsafe expression rejection, and structured failures. |
-| `tests/test_stage2_orchestrator.py` | fake LLM and routing tests | Checks that the right path runs, and confirms when the calculator is or is not called. |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server (must start with `http://` or `https://`) |
+| `OLLAMA_MODEL` | `qwen3:8b` | Model for planning and answers (`name` and `name:latest` are treated as equal) |
+| `OLLAMA_TIMEOUT_SECONDS` | `120` | Time-out for each model request |
 
-The main design boundary is: **the script handles the user interface; the LLM client handles model transport; the orchestrator chooses and coordinates; the agent owns a responsibility; the tool performs the restricted operation.** This lets us change one part without turning the CLI into a monolithic program.
+Engine limits are arguments of `create_stage4_orchestrator()`:
+`max_parallel_agents=4`, `agent_timeout_seconds=45`, `max_retries_per_task=1`.
+External API calls have their own 15-second time-out.
 
-#### Files created or changed
+### Troubleshooting
 
-- `src/agents/base_agent.py` — shared abstract agent interface and structured `AgentResult`.
-- `src/agents/calculator_agent.py` — calculator responsibility, input validation, tool call, and success/failure result.
-- `src/tools/calculator.py` — AST-based arithmetic evaluator with an explicit operator allow-list; it never calls `eval`.
-- `src/llm/prompts.py` — separate planner, direct-answer, and final-synthesis instructions.
-- `src/llm/qwen_client.py` — extended `generate` to accept an optional system prompt while preserving the Stage 1 call form.
-- `src/orchestrator/single_agent.py` — JSON plan validation, calculator selection, safe fallback, and final response coordination.
-- `stages/stage2/stage2.py` — independently runnable Stage 2 CLI with visible agent selection and tool output.
-- `tests/test_calculator_agent.py` — tool arithmetic, unsafe syntax, limits, and agent result tests.
-- `tests/test_stage2_orchestrator.py` — deterministic routing, tool result, direct answer, and malformed-plan tests.
-- `tests/test_qwen_client.py` — added verification that system instructions are sent as a separate message.
-
-#### Folder structure after Stage 2
-
-```text
-ai-agent-orchestration/
-├── .env.example
-├── .gitignore
-├── README.md
-├── pyproject.toml
-├── logs/.gitkeep
-├── src/
-│   ├── __init__.py
-│   ├── agents/
-│   │   ├── __init__.py
-│   │   ├── base_agent.py
-│   │   └── calculator_agent.py
-│   ├── llm/
-│   │   ├── __init__.py
-│   │   ├── prompts.py
-│   │   └── qwen_client.py
-│   ├── monitoring/__init__.py
-│   ├── orchestrator/
-│   │   ├── __init__.py
-│   │   └── single_agent.py
-│   ├── registry/__init__.py
-│   └── tools/
-│       ├── __init__.py
-│       └── calculator.py
-├── stages/
-│   ├── stage1/stage1.py
-│   ├── stage2/
-│   │   ├── __init__.py
-│   │   └── stage2.py
-│   ├── stage3/__init__.py
-│   └── stage4/__init__.py
-└── tests/
-    ├── test_calculator_agent.py
-    ├── test_qwen_client.py
-    └── test_stage2_orchestrator.py
-```
-
-#### Important implementation details
-
-- The base `Agent` class defines a consistent `run(task_input)` interface. `AgentResult` stores the agent name, success flag, output mapping, and optional error so later agents can share a common return shape.
-- Each Stage 3 specialization sets its own `name`, `description`, and `instructions`. `build_default_agents()` exposes those descriptions and instructions to the planner so Qwen can distinguish capabilities before selecting tasks; the deterministic agent code still enforces input and output rules.
-- The calculator parses input with Python's `ast` module and recursively visits only numeric constants, parentheses, unary signs, and `+`, `-`, `*`, `/`, `//`, `%`, and `**`. Names, function calls, attributes, and other syntax are rejected. Expression length, AST size, exponent, literal size, and result magnitude are bounded. Complex results and division by zero produce structured errors.
-- Planner JSON is validated before use. Markdown code fences and surrounding model text are tolerated by locating a JSON object with the required `requires_calculator` field. No arbitrary LLM-generated code is evaluated.
-- `TextGenerator` is a Python `Protocol`, which allows the orchestrator to use either `QwenClient` or a deterministic fake in tests without installing a testing framework.
-- The system uses ordinary functions rather than `async` because Stage 2 performs one local calculation. Parallelism becomes useful only when later stages add independent I/O tasks.
-
-#### Dependencies and external resources
-
-No third-party Python packages were introduced. Stage 2 uses the Python standard library's [ast](https://docs.python.org/3/library/ast.html), [operator](https://docs.python.org/3/library/operator.html), [json](https://docs.python.org/3/library/json.html), [re](https://docs.python.org/3/library/re.html), `dataclasses`, and `typing`. The AST is used to inspect a restricted expression tree; the operator module provides direct arithmetic functions. There are no credentials and no new external APIs. Ollama remains the local model interface documented under Stage 1.
-
-#### Commands and expected output
-
-From the project root, with Ollama running and `qwen3:8b` available:
-
-```bash
-source .venv/bin/activate
-python -m unittest discover -s tests -v
-python stages/stage2/stage2.py
-python stages/stage2/stage2.py --prompt "What is 23 times 47?"
-python stages/stage2/stage2.py --prompt "Explain in one sentence what an AI agent is."
-```
-
-For arithmetic, expect `Selected agent: calculator`, a structured tool result such as `{'expression': '23 * 47', 'value': 1081}`, and a Qwen response based on that value. For a general question, expect `Selected agents: none (Qwen will answer directly)` and a direct Qwen response. In interactive mode, type `:quit` or press `Ctrl-C` to exit.
-
-#### Tests performed and actual results
-
-The complete offline suite now has **19 passing tests**. It verifies safe arithmetic, rejected code-like expressions, division by zero, exponent and complex-result limits, structured agent success/failure, Qwen system-message construction, one-agent selection, no-agent selection, successful result synthesis, malformed-plan rejection, and direct-answer fallback. All model and tool behavior in unit tests is deterministic; tests do not contact Ollama or depend on model output.
-
-Live checks against the existing local Qwen3 8B model also passed:
-
-- `What is 23 times 47?` selected the Calculator Agent; the tool returned `1081`, and Qwen reported the result.
-- `Explain in one sentence what an AI agent is.` selected no specialized agent and received a direct Qwen answer.
-- `Calculate 2 / 0 and report what the calculator returns.` selected the Calculator Agent; the tool reported division by zero, and Qwen explained that exact tool error without inventing a value.
-- The user ran `Calculate ((18473 * 926) + (7315 ** 2) - 48291) / 17`. Qwen selected the Calculator Agent and the tool returned `4,150,996.0`, which is correct. A preliminary expected result I gave before the user's run was incorrect; the actual tool calculation and user transcript establish the correct result.
-
-#### Problems encountered and debugging
-
-1. One initial test assertion expected the phrase `AI agent`, while the mocked response used `An agent`. The implementation was correct; the assertion was changed to check the intended concept, and the suite passed.
-2. Qwen sometimes answered a general question in natural language instead of following the planner's JSON-only instruction. The raw response was inspected. The orchestrator now routes non-arithmetic requests to a direct-answer call if the planner response is not valid JSON. For arithmetic-looking requests, it fails closed and refuses to bypass the calculator.
-3. A negative fractional power can produce a complex number in Python. The tool now rejects complex results so the structured result remains JSON-compatible.
-
-#### Architectural decisions, changes, and limitations
-
-The calculator was implemented with a small AST allow-list instead of `eval`, ensuring Qwen can request arithmetic but cannot cause general Python execution. No agent framework was added because the purpose of this stage is to make the selection and invocation flow visible. The LLM client gained an optional system prompt parameter; existing Stage 1 calls remain valid.
-
-Known limits: the calculator supports arithmetic only, not variables, units, symbolic algebra, or complex numbers. The planner uses a compact JSON schema and a conservative keyword/pattern check if Qwen fails to produce it; this is not a general-purpose language planner. Prompts remain stateless. Stage 2 does not add parallel execution, a registry, retries, or persistent execution logs.
-
-**Stage status:** implementation complete; all 19 offline tests and four live examples passed. The user approved Stage 2 before Stage 3 began.
-
-### Stage 3: Multiple AI agents
-
-#### Objective and agents selected
-
-Stage 3 adds multiple reusable agents and lets Qwen select only the ones needed for a request. The catalog contains:
-
-- **Calculator Agent** — reused from Stage 2 for exact arithmetic.
-- **Weather Agent** — geocodes a city and retrieves current weather fields from Open-Meteo.
-- **Research Agent** — searches Wikipedia and returns one article summary and source URL.
-- **Data Analysis Agent** — computes simple word/sentence counts and frequent terms from a research summary.
-- **Report Agent** — formats existing research and analysis outputs into a concise report.
-
-Open-Meteo and Wikipedia are public services that avoid paid credentials. Data Analysis and Report are local agents that demonstrate dependencies without sending their inputs to an additional service.
-
-#### Architecture and execution flow
-
-1. `stages/stage3/stage3.py` loads the shared Qwen client and builds the five-agent catalog with `build_default_agents()`.
-2. `MultiAgentCoordinator.handle()` asks Qwen for one JSON plan with `strategy` and a list of `tasks`. Each task has an ID, agent name, literal input object, and `depends_on` task IDs.
-3. `_find_plan_object()` extracts JSON, and `_validate_plan()` checks the strategy, task shape, safe IDs, available agent names, and dependency order before any agent runs. A malformed plan gets one correction attempt. An invalid or unavailable agent is never invoked.
-4. `_execute()` finds tasks whose dependencies are complete. For independent parallel tasks, it creates concurrent coroutines with `asyncio.gather()`. For a sequential plan, it runs one ready task at a time.
-5. `_execute_one()` passes real serialized dependency results under `task_input["dependencies"]`, then calls the agent's synchronous `run()` method in a worker thread with `asyncio.to_thread()`. A semaphore caps concurrent agents. An agent crash becomes a structured failure, independent tasks continue, and dependent tasks are marked skipped.
-6. Weather and Research agents call their tools. Data Analysis reads the successful research summary; Report reads both research and analysis outputs. Each returns the shared `AgentResult` structure.
-7. `_build_final_prompt()` includes the original request, validated plan, and actual outcomes. Qwen writes the user-facing answer. The prompt directs Qwen to disclose failed tasks and not add unsupported details.
-
-The planner supports `direct`, `single`, `parallel`, and `sequential` plans. Stage 3 uses a simple in-code dictionary as its agent catalog; discovery and routing move into the dedicated registry and router in Stage 4. A sequential plan is currently ordered one task at a time, even when some tasks in that sequence are independent. Stage 4 can improve this into a general mixed dependency scheduler.
-
-#### Python async/await in this stage
-
-`MultiAgentCoordinator.handle()` is declared with `async def` because it coordinates potentially slow network tools. The CLI calls it with `asyncio.run()`, which creates and closes an event loop for the current request. `_execute()` uses `asyncio.gather()` to wait for several independent `_execute_one()` coroutines together. Each coroutine uses `asyncio.to_thread(agent.run, ...)`: the API clients use ordinary blocking `urllib`, so a worker thread keeps one HTTP wait from blocking the event loop and lets another independent tool run. The `asyncio.Semaphore` limits the number of active agent calls. In sequential mode, the scheduler awaits one task before checking which dependent task can run next. No `async` code is added to Stage 1 or Stage 2 flows.
-
-#### Files created or changed
-
-- `src/llm/prompts.py` — adds the Stage 3 planner prompt builder and final-answer instructions while retaining the Stage 2 prompts.
-- `src/tools/json_api.py` — shared bounded JSON GET helper with timeout, user agent, and HTTP/JSON error conversion.
-- `src/tools/weather.py` — Open-Meteo city geocoding and current observation retrieval.
-- `src/tools/wikipedia_search.py` — Wikipedia page search, summary retrieval, and location-interest query normalization.
-- `src/agents/weather_agent.py` — validates city input and returns weather data as an `AgentResult`.
-- `src/agents/research_agent.py` — accepts `topic` or `query`, invokes Wikipedia, and returns a sourced summary.
-- `src/agents/data_analysis_agent.py` — analyzes supplied or dependency-provided source text.
-- `src/agents/report_agent.py` — formats only successful research and analysis data.
-- `src/agents/__init__.py`, `src/tools/__init__.py` — export the Stage 3 implementations for shared imports.
-- `src/orchestrator/multi_agent.py` — available-agent catalog, plan models and validation, async dependency runner, failure handling, and result aggregation for this stage.
-- `stages/stage3/stage3.py` — independent Stage 3 command line with agent list, selected strategy, start/finish logs, outputs, and final response.
-- `tests/test_stage3_agents.py` — agent input/output behavior tests.
-- `tests/test_stage3_coordinator.py` — deterministic tests for one agent, parallel tasks, sequential dependencies, direct requests, invalid plans, malformed-plan repair, and failure handling.
-- `tests/test_stage3_tools.py` — deterministic mocked API response tests for weather and Wikipedia tools.
-
-#### Folder structure after Stage 3
-
-```text
-ai-agent-orchestration/
-├── .env.example
-├── .gitignore
-├── README.md
-├── pyproject.toml
-├── logs/.gitkeep
-├── src/
-│   ├── __init__.py
-│   ├── agents/
-│   │   ├── __init__.py
-│   │   ├── base_agent.py
-│   │   ├── calculator_agent.py
-│   │   ├── data_analysis_agent.py
-│   │   ├── report_agent.py
-│   │   ├── research_agent.py
-│   │   └── weather_agent.py
-│   ├── llm/
-│   │   ├── __init__.py
-│   │   ├── prompts.py
-│   │   └── qwen_client.py
-│   ├── monitoring/
-│   │   └── __init__.py
-│   ├── orchestrator/
-│   │   ├── __init__.py
-│   │   ├── multi_agent.py
-│   │   └── single_agent.py
-│   ├── registry/
-│   │   └── __init__.py
-│   └── tools/
-│       ├── __init__.py
-│       ├── calculator.py
-│       ├── json_api.py
-│       ├── weather.py
-│       └── wikipedia_search.py
-├── stages/
-│   ├── stage1/
-│   │   └── stage1.py
-│   ├── stage2/
-│   │   ├── __init__.py
-│   │   └── stage2.py
-│   ├── stage3/
-│   │   ├── __init__.py
-│   │   └── stage3.py
-│   └── stage4/
-│       └── __init__.py
-└── tests/
-    ├── test_calculator_agent.py
-    ├── test_qwen_client.py
-    ├── test_stage2_orchestrator.py
-    ├── test_stage3_agents.py
-    ├── test_stage3_coordinator.py
-    └── test_stage3_tools.py
-```
-
-#### API and external resource details
-
-- **Open-Meteo Geocoding API** — [official geocoding docs](https://open-meteo.com/en/docs/geocoding-api). `fetch_current_weather()` in `src/tools/weather.py` sends a city name, language, and one-result limit to `https://geocoding-api.open-meteo.com/v1/search`; it receives location name, country, latitude, and longitude.
-- **Open-Meteo Forecast API** — [official forecast docs](https://open-meteo.com/en/docs). The same function sends the coordinates, requested current fields, and `timezone=auto` to `https://api.open-meteo.com/v1/forecast`; it receives modelled current temperature, apparent temperature, humidity, precipitation, wind, weather code, time, and timezone. Non-commercial use of the public endpoints needs no API key. Forecast fields are model output and may differ from a nearby ground weather station; request timeouts and service availability limit retrieval.
-- **Wikimedia REST API** — [official REST API documentation](https://www.mediawiki.org/wiki/Wikimedia_REST_API/en) and [REST API getting started guide](https://www.mediawiki.org/wiki/API:REST_API/Get_started). `search_wikipedia()` in `src/tools/wikipedia_search.py` sends a search phrase to `https://en.wikipedia.org/w/rest.php/v1/search/page` and then requests the selected title's summary from `https://en.wikipedia.org/api/rest_v1/page/summary/{title}`. Responses include article title, description, extract, and source URL. Public read access does not require credentials; the client sends a descriptive User-Agent and applies a timeout. It selects one Wikipedia result, which is useful for a demo but is not broad multi-source research. Wikipedia content can change and should be checked at its source for high-stakes use.
-- **Python standard library** — [asyncio](https://docs.python.org/3/library/asyncio.html), [urllib.request](https://docs.python.org/3/library/urllib.request.html), and [concurrent.futures / threads](https://docs.python.org/3/library/asyncio-task.html#running-in-threads) provide asynchronous coordination and HTTP transport without additional packages.
-
-No external code was copied. The endpoint shapes and parameters follow the official API documentation linked above.
-
-#### Commands and expected output
-
-From the project root, with Ollama and network access available:
-
-```bash
-source .venv/bin/activate
-python -m unittest discover -s tests -v
-python stages/stage3/stage3.py
-python stages/stage3/stage3.py --prompt "What is the current weather in Chennai?"
-python stages/stage3/stage3.py --prompt "Find the current weather in Chennai and research interesting places in Chennai."
-python stages/stage3/stage3.py --prompt "Research solar energy using Wikipedia, analyze the retrieved summary, then prepare a concise report."
-```
-
-The script first lists all available agents. Then logs show the selected agents and strategy, followed by each agent's start and finish. Results and Qwen's final answer appear after the run. For parallel weather and research, the two `started` log lines appear before either `finished` line. For the solar-energy request, the log order is Research → Data Analysis → Report.
-
-#### Tests performed and actual results
-
-The complete deterministic suite has **37 passing tests**. It covers all four individual Stage 3 agents, mocked weather and Wikipedia tool responses, a thread-barrier proof that independent tasks overlap, single-agent selection, a three-agent sequential dependency chain, no-agent direct answers, malformed-plan repair, unknown agent rejection, dependency placeholder cleanup, and failure propagation. The test suite does not require Ollama or make external API requests.
-
-Live runs with the local Qwen3 8B model and real APIs verified:
-
-- **Single agent:** Qwen chose Weather Agent for Chennai; Open-Meteo returned the temperature, apparent temperature, humidity, wind, condition, and local time.
-- **Single agent:** Qwen chose Research Agent for an Eiffel Tower question; Wikipedia returned an article summary and URL.
-- **Parallel:** Qwen selected Weather and Research for independent Chennai questions; both logged start before completion and both returned results.
-- **Sequential:** Qwen selected Research → Data Analysis → Report for solar energy. Research returned a 113-word Wikipedia summary; analysis counted 113 words and 4 sentences; Report used those results and the source URL.
-- **No specialized agent:** Qwen returned a direct answer to “Explain in one sentence what an AI agent is,” with strategy `direct` and no selected agents.
-- **Calculator:** Qwen selected the reused Calculator Agent for `65 * 78`; its tool returned `5070`.
-
-#### Problems encountered, debugging, and solutions
-
-1. **A vague tourism query selected an unrelated Wikipedia result.** A search for “interesting places in Chennai” first returned the Chennai Express film. We checked the official search API with tourism-oriented query phrases, then added prompt guidance and normalized “interesting places in <city>” to “tourist attractions in <city>.” A live rerun returned the Wikipedia list of tourist attractions in Chennai.
-2. **The local model occasionally produced malformed task JSON or pseudo dependency paths.** One plan omitted a list field and an earlier plan inserted strings like `dependencies.research_summary` into task input. The coordinator now permits one correction attempt, validates the corrected plan, strips pseudo paths from literal inputs, and passes actual successful results as structured `dependencies`. Tests confirm that a failed dependency prevents the next agent from running.
-3. **A simulated agent crash printed a stack trace during an initial unit test run.** The coordinator correctly isolated the failure, but the test output was noisy. The test now captures and checks the expected error log while still verifying that independent work completes and dependents are skipped.
-
-#### Technology decisions, changes, and limitations
-
-- Public APIs were selected to avoid paid credentials and keep the tool layer understandable. Open-Meteo provides location coordinates and weather fields; Wikimedia provides one article summary.
-- The project continues to use custom agent/coordinator code. No LangChain, LangGraph, CrewAI, AutoGen, or other orchestration framework was added.
-- Existing Stage 1 and Stage 2 clients and Calculator Agent are reused. `QwenClient.generate()` already supports system prompts, so no duplicate model initialization is added.
-- Stage 3 uses an in-code agent catalog. Stage 4 later moved discovery and metadata into `AgentRegistry` while reusing the same five agent implementations.
-- Current limits: Wikipedia retrieval returns one article, planner output can still fail after one correction, a plan uses one overall execution strategy rather than a mixed parallel/dependent graph, and tool calls have no retry policy. The free Open-Meteo endpoints are for non-commercial use; network access is required for Weather and Research agents.
-
-**Stage status:** implementation complete; all 37 stage-level offline tests passed, and live single, parallel, sequential, calculator, and direct-answer examples were verified. Stage 4 now reuses these agents and adds its own orchestration layer.
-
-### Stage 4: Registry-backed orchestration engine and web interface
-
-#### Objective and behavior
-
-Stage 4 combines the Stage 1–3 components into one reusable orchestration service. Qwen proposes a task graph using the five registered agents; Python validates the graph, resolves each name through the registry, runs ready tasks concurrently, waits for dependencies, records every outcome, and asks Qwen to explain the results. A general question can take a direct-answer path with no specialized agent. Invalid plans get one repair attempt. Unknown agent names are rejected before tools run. A failed prerequisite causes dependent tasks to be marked skipped while independent work can continue.
-
-The terminal entry point is `stages/stage4/orchestrator.py`. The browser entry point is `stages/stage4/ui.py`, which calls the same factory and orchestrator; the UI does not implement a second planner or execution path.
-
-#### Exact Stage 4 call sequence
-
-```mermaid
-sequenceDiagram
-    actor User
-    participant Entry as Stage 4 CLI or Streamlit UI
-    participant Factory as create_stage4_orchestrator()
-    participant Core as Stage4Orchestrator.run()
-    participant Planner as TaskPlanner.plan()
-    participant Qwen as QwenClient.generate()
-    participant Router as AgentRouter.route()
-    participant Registry as AgentRegistry
-    participant Engine as ExecutionEngine.execute()
-    participant Agent as Selected Agent and Tool
-    participant Aggregator as ResultAggregator
-    Entry->>Factory: construct shared application
-    Factory-->>Entry: orchestrator with five agents
-    Entry->>Core: run(user_request)
-    Core->>Planner: request a validated task graph
-    Planner->>Registry: describe_for_planner()
-    Planner->>Qwen: generate(JSON planning prompt)
-    Qwen-->>Planner: proposed JSON plan
-    Planner-->>Core: TaskPlan (or empty direct-answer plan)
-    Core->>Router: route(TaskPlan)
-    Router->>Registry: get(agent_name) for every task
-    Registry-->>Router: AgentDefinition handles
-    Router-->>Core: RoutedPlan
-    Core->>Engine: execute(RoutedPlan)
-    Engine->>Agent: run(input plus successful dependency results)
-    Agent-->>Engine: AgentResult
-    Engine-->>Core: ordered TaskExecutionRecord values
-    Core->>Aggregator: aggregate(records)
-    Aggregator-->>Core: counts and validated records
-    alt report agent returned a report
-        Core-->>Entry: report artifact plus source links and limitations
-    else no report artifact
-        Core->>Qwen: generate(final prompt with recorded results)
-        Qwen-->>Core: final response
-    end
-    Core-->>Entry: OrchestrationResult; CLI/UI displays it
-```
-
-The first Python code called by a terminal run is `main()` in `stages/stage4/orchestrator.py`; it asks `create_stage4_orchestrator()` to construct the application before it accepts or runs the prompt. In the browser case, Streamlit imports and calls `main()` in `stages/stage4/ui.py`; the cached `get_orchestrator()` calls the same factory. The factory creates a `QwenClient`, five registered Stage 1–3 agents, `TaskPlanner`, `AgentRouter`, `ExecutionEngine`, `ResultAggregator`, and `StructuredLogger`. During each request, `Stage4Orchestrator.run()` calls these components in the order shown above. So the LLM is initialized first, but it is the planner component that invokes Qwen to choose the agents; the registry is consulted to describe agents before that planning call and again to verify the model's choices.
-
-#### Stage 4 files and code responsibilities
-
-| File | Main code and why it exists |
+| Message | Fix |
 |---|---|
-| `src/registry/agent_registry.py` | `AgentDefinition` stores a stable name, description, responsibility, capabilities, tool names, and an agent object. `AgentRegistry.register()` validates entries and prevents duplicate names; `get()` raises an actionable error for unknown names; `list_agents()` returns a stable snapshot; `discover_by_capability()` and `discover()` support exact and text-ranked discovery; `describe_for_planner()` turns registry data into prompt text. This removes agent-selection `if/elif` branches from the orchestrator. |
-| `src/registry/default_agents.py` | `create_default_registry()` constructs Calculator, Weather, Research, Data Analysis, and Report agents from earlier stages, adds their metadata, and registers each one. It marks Report as able to run with partial dependencies so one failed travel-data branch does not discard successful research. This is the single inventory used by both CLI and UI. |
-| `src/orchestrator/models.py` | Frozen dataclasses define the information passed across boundaries: `PlannedTask` and `TaskPlan` represent model output after validation; `RoutedTask` and `RoutedPlan` pair tasks with registered implementations; `TaskExecutionRecord` captures status, attempts, times, dependencies, tools, result, and error; `AggregatedResults` and `OrchestrationResult` are complete return values for the UI and terminal. Explicit types make each handoff inspectable. |
-| `src/llm/prompts.py` | Stage 4 planner and response system prompts describe the JSON task schema, registered agent choices, evidence-grounded answers, direct answers, and safe planning/routing errors. Final wording instructions prohibit unsupported locations, climate claims, prices, and dates. Keeping prompts here prevents CLI, UI, and engine code from duplicating model instructions. |
-| `src/orchestrator/task_planner.py` | `TaskPlanner.plan()` formats the agent catalog into the planning prompt, calls the shared LLM, extracts JSON (including fenced JSON), validates task IDs, inputs, dependencies, task limits, and cycles, and allows one correction request if invalid. It strips symbolic dependency placeholders because Python injects actual upstream results at execution time. `_ensure_tourism_research()` adds a focused attractions query when a trip plan omitted it. `_attach_requested_weather_window()` marks a requested week/date range so current conditions cannot be mistaken for a forecast. `_remove_unsupported_calculations()` removes expressions with unprovided prices or unresolved variables. `_annotate_missing_trip_evidence()` records missing price and forecast sources. If Qwen still returns invalid JSON for a recognizable travel request, `_build_safe_trip_fallback()` creates a bounded research/weather/report plan. |
-| `src/orchestrator/agent_router.py` | `AgentRouter.route()` looks up every planned agent by exact registry name and returns a `RoutedPlan`. It rejects unknown names before execution and reports available names or similar capabilities. Routing is separate from planning so a model-generated name never becomes an arbitrary Python import or command. |
-| `src/orchestrator/execution_engine.py` | `ExecutionEngine.execute()` repeatedly finds tasks whose dependencies have finished, marks children of failed tasks as skipped, and runs each ready wave with `asyncio.gather`. A semaphore caps parallel agent calls. `_run_one()` inserts successful direct and transitive dependency outputs, calls synchronous agents through `asyncio.to_thread`, enforces a timeout, validates `AgentResult`, retries likely transient failures within the configured bound, and records the final state. A registered agent such as Report can opt into partial dependencies and use the successful branches of a plan. Results return in plan order even if parallel tasks finish in another order. |
-| `src/orchestrator/result_aggregator.py` | `ResultAggregator.aggregate()` checks the execution record set and counts success, failure, and skipped outcomes. `build_final_prompt()` passes the original request, planning notes, and structured outcomes to Qwen when there is no Report artifact. |
-| `src/orchestrator/stage4_orchestrator.py` | `Stage4Orchestrator.run()` is the top-level coordinator. It creates an execution ID, logs the request, calls planner → router → execution engine → aggregator, and returns an `OrchestrationResult`. If Report produced a source-grounded artifact, `_render_report_output()` returns it with source links and known limitations instead of asking Qwen to add unsupported details; otherwise the orchestrator asks Qwen to compose a response. It also handles direct answers and planning/routing/model errors. `_overall_status()` reports `partial_failure` when planning notes or tool failures leave part of the request unanswered. |
-| `src/agents/research_agent.py` | `ResearchAgent.run()` accepts `topic`, `query`, `search_term`, `location`, or `city`; normalizes the common Cochin alias to Kochi; and rejects a result for climate queries when the returned article contains no climate/weather evidence. |
-| `src/agents/weather_agent.py` and `src/tools/weather.py` | WeatherAgent maps bare Cochin to Kochi, India, rejects future date-range tasks because the tool only fetches current conditions, and forwards optional country codes. The tool uses Open-Meteo's `countryCode` filter and confirms the returned country before requesting coordinates, preventing a same-name city in another country from silently winning. |
-| `src/agents/report_agent.py` | `ReportAgent.run()` combines all successful research dependencies and any available text analysis into one report. It can produce a research-only report and ignores failed branches, so a forecast failure does not erase successful attraction research. |
-| `src/tools/wikipedia_search.py` | Research queries normalize travel wording, request up to ten candidates, rank titles/descriptions against the requested place, then retrieve the selected article summary and source URL. The output still represents one article, not a complete travel guide. |
-| `src/orchestrator/stage4_factory.py` | `create_stage4_orchestrator()` wires all components together and ensures one Qwen client and one registry are shared. Optional parameters let tests inject a fake model, log path, timeout, parallel limit, or retry count. |
-| `src/monitoring/structured_logger.py` | `StructuredLogger.log()` writes one JSON object per line with a UTC timestamp and execution ID. A thread lock keeps concurrent writes intact. `_redact()` recursively masks common credential keys and bearer/token patterns before user prompts, model plans, tool calls, and outcomes are logged. |
-| `stages/stage4/orchestrator.py` | The CLI `main()` parses `--prompt` and `--log-file`, initializes and checks Ollama, prints available agents, supports interactive requests or one-shot execution, and formats plan/task/final response information. It delegates actual coordination to the shared orchestrator. |
-| `stages/stage4/ui.py` | Streamlit `main()` renders available agent descriptions, a chat input, conversation history, run status, final response, and expandable plan/results. `get_orchestrator()` caches the shared application across Streamlit reruns. `asyncio.run()` bridges the async engine into the synchronous Streamlit script. |
-| `tests/test_stage4_registry.py` | Covers registration, duplicate names, name lookup, capability discovery, and default catalog population. |
-| `tests/test_stage4_planner.py` | Tests cover valid JSON plans, dependency placeholder cleanup, one repair, fail-closed cycles, direct-answer plans, future-window and missing-attractions completion, unsupported number and variable filtering, and the safe trip fallback after malformed JSON. |
-| `tests/test_stage4_execution_and_logging.py` | Confirms transient retry, transitive dependency handoffs, partial report execution, and secret redaction in valid JSONL events. Stage 3 coordinator tests additionally exercise single, parallel, sequential, direct, malformed, unknown-agent, and partial-failure orchestration scenarios that Stage 4 reuses. |
+| `Could not reach Ollama at ...` | Open the Ollama app or run `ollama serve`. |
+| `Model 'qwen3:8b' is not available in Ollama` | `ollama pull qwen3:8b`, or set `OLLAMA_MODEL` to a model from the list shown. |
+| Weather or research tasks fail with `Could not reach the public API` | Check your internet connection; Open-Meteo or Wikipedia may be briefly unavailable (one automatic retry is made). |
+| `planning_error` | The model did not return a usable plan twice. Rephrase the request more explicitly. |
 
-#### How tasks are executed and failures handled
+## 8. Using the CLI and the web UI
 
-The planner returns a directed acyclic graph: each task has an ID, registered agent name, JSON input object, and zero or more `depends_on` IDs. Validation catches duplicate/unsafe IDs, wrong field types, self-links, unknown dependency IDs, cycles, and excessive task count before execution. The router then checks all agent names. The execution engine runs independent tasks from the same ready wave concurrently; a dependent task becomes ready after each prerequisite has a record. By default every prerequisite must succeed, while Report may opt into partial dependencies and inspect successful branches. Tasks receive direct and ancestor results under `task_input["dependencies"]`. The final status is `succeeded`, `partial_failure`, or `failed`; a `partial_failure` also marks a request with planning notes that identify unsupported sub-questions.
-
-The default runtime limits are four concurrent agents, a 45-second timeout per agent call, and one retry for likely transient connection, timeout, HTTP 429, or HTTP 5xx errors. Domain errors such as invalid arithmetic are not retried. The tool implementations themselves have shorter network request timeouts. Python cannot stop an already-running worker thread when `asyncio.wait_for` reports a timeout; the request is marked timed out, but that underlying thread may finish later. This is recorded as a limitation. The Weather Agent returns current conditions only; if a request names a future travel window, the planner attaches that window to the weather task and the agent reports that it cannot forecast it. The Report Agent may continue with other successful sources.
-
-#### Install and run Stage 4
-
-From the repository root:
+### Stage 4 CLI
 
 ```bash
-uv sync
-source .venv/bin/activate
-python -m unittest discover -s tests -v
-python stages/stage4/orchestrator.py
-python stages/stage4/orchestrator.py --prompt "Find the current weather in Chennai and research tourist attractions in Chennai."
+uv run python stages/stage4/orchestrator.py                         # interactive; :quit to exit
+uv run python stages/stage4/orchestrator.py --prompt "Calculate (18473 * 926 + 7315 ** 2 - 48291) / 17"
+uv run python stages/stage4/orchestrator.py --log-file /tmp/run.jsonl
 ```
 
-To launch the browser UI:
+It checks Ollama, lists the registered agents, then for each request prints the
+execution ID, overall status, the validated plan, every task record (status,
+attempts, tools, result or error), the counts and the final response.
+
+### Streamlit UI
 
 ```bash
-cd "/Users/raj/Documents/Projects/Agent Orchestrator/ai-agent-orchestration"
-source .venv/bin/activate
-python -m streamlit run stages/stage4/ui.py --server.address 127.0.0.1
+uv run streamlit run stages/stage4/ui.py --server.address 127.0.0.1    # http://127.0.0.1:8501
 ```
 
-Streamlit prints the local URL, normally `http://127.0.0.1:8501`, and opens a browser tab when possible. The address setting binds it to this Mac's loopback interface. Keep Ollama running with the configured `qwen3:8b` model; Weather and Research also need internet access. The UI lists each agent and its capabilities in the sidebar. Submissions run independently: displayed chat history is review context, not a multi-turn memory sent to Qwen. Expand **Execution details** to inspect the validated plan and per-agent outcomes. JSONL events are appended to `logs/stage4.jsonl`; this file is ignored by Git.
+- **Sidebar:** every registered agent with its responsibility, capabilities and
+  tools; the log path; a button to clear the visible conversation.
+- **Chat:** type a request. A status box shows progress and the final status.
+- **Execution details** (under each answer): execution ID, overall status, the
+  validated plan as JSON, success/failure/skip counts, and every agent's full record.
 
-#### Five-agent capability-check prompt
+Each message is an independent run. The visible history is **not** sent back to the
+model as memory.
 
-Run `python orchestrator.py` from `stages/stage4/` (or submit the prompt in the Streamlit page), then paste this request:
+### Earlier stages
+
+```bash
+uv run python stages/stage1/stage1.py     # chat with Qwen
+uv run python stages/stage2/stage2.py     # calculator agent chosen by Qwen
+uv run python stages/stage3/stage3.py     # five agents, Stage 3 coordinator
+```
+
+Each accepts `--prompt "..."` for a single request.
+
+### Requests to try
+
+| Request | What it shows |
+|---|---|
+| `Calculate (18473 * 926 + 7315 ** 2 - 48291) / 17` | Single task; exact arithmetic from the AST calculator |
+| `What is the weather in Chennai and what is the Eiffel Tower?` | Two independent tasks in one parallel wave |
+| `Research solar energy, analyse the summary and write a report` | Three dependent waves and a deterministic report with its source |
+| `Plan a trip to Kochi and estimate the hotel budget` | No invented prices: a planning note says no price source exists |
+| `Explain what an API is` | Empty plan; Qwen answers directly |
+
+**Capability check using all five agents:**
 
 ```text
 Run a capability check using all five registered agents for Chennai, India.
 
 1. Weather: retrieve current conditions for Chennai, India now. Do not make a future forecast.
 2. Research: use Wikipedia to retrieve one source about tourist attractions in Chennai and return its title, summary, and URL.
-3. Data Analysis: analyze only the successful Research Agent summary. Return its word count, sentence count, and top terms. Do not analyze this instruction or invent hotel-review data.
-4. Calculator: evaluate exactly ((2000 * 2) + (800 * 2 * 2) + (500 * 2 * 2)). These are sample prices I supplied, not researched market prices: one room at ₹2,000 per night for 2 nights, food at ₹800 per person per day for 2 people for 2 days, and local transport at ₹500 per person per day for 2 people for 2 days.
-5. Report: create a sourced report from the research result and its analysis. Keep the Weather and Calculator results as separate task results in the execution records; do not claim the report includes data it did not receive.
-
-Show the selected agent tasks and their outputs. Do not search for hotels, analyze reviews, recommend future dates, or estimate real market prices.
+3. Data Analysis: analyze only the successful Research Agent summary. Return its word count, sentence count, and top terms.
+4. Calculator: evaluate exactly ((2000 * 2) + (800 * 2 * 2) + (500 * 2 * 2)). These are sample prices I supplied: one room at 2000 per night for 2 nights, food at 800 per person per day for 2 people for 2 days, and local transport at 500 per person per day for 2 people for 2 days.
+5. Report: create a sourced report from the research result and its analysis. Keep the Weather and Calculator results as separate task results.
 ```
 
-The expected calculator result is **₹9,200** under the sample assumptions. In the terminal, check that Weather, Research, Data Analysis, Calculator, and Report each have a task record; Data Analysis should use the retrieved article summary rather than the instruction text. In Streamlit, expand **Execution details** to inspect each task. Report's formatted artifact contains the research summary and analysis; Weather and Calculator results are listed separately because those values are not inputs to the Report Agent's template.
+The calculation should equal **9,200**. Because Qwen writes the plan, task choice
+can vary from run to run: check the validated plan and the records, not only the
+final text. The report contains research and analysis; weather and calculator
+results appear in their own task records.
 
-#### Automated test results and success rate
+## 9. Project structure, tests and logs
 
-The complete deterministic suite was run from the project virtual environment with `python -m unittest discover -s tests -v`: **71 of 71 tests passed (100% pass rate)**. Regression tests cover alias normalization, irrelevant climate-source rejection, place-specific search ranking, omitted or invented budget inputs, future date-range handling, safe travel-plan fallback, transitive dependencies, partial reports, grounded report rendering, and Data Analysis input selection. Tests use fakes/mocks and do not require a live model or external network. This percentage describes the finite automated suite only; it does not guarantee model accuracy or external API uptime.
+```text
+ai-agent-orchestration/
+├── src/
+│   ├── llm/
+│   │   ├── qwen_client.py          Ollama client (standard library only)
+│   │   └── prompts.py              All system prompts and planner prompt builders
+│   ├── agents/
+│   │   ├── base_agent.py           Agent ABC + AgentResult
+│   │   ├── calculator_agent.py     ┐
+│   │   ├── weather_agent.py        │ the five specialised agents
+│   │   ├── research_agent.py       │
+│   │   ├── data_analysis_agent.py  │
+│   │   └── report_agent.py         ┘
+│   ├── tools/
+│   │   ├── calculator.py           Restricted AST arithmetic
+│   │   ├── weather.py              Open-Meteo geocoding + current conditions
+│   │   ├── wikipedia_search.py     Wikipedia search, relevance ranking, summary
+│   │   └── json_api.py             Bounded JSON GET helper
+│   ├── registry/
+│   │   ├── agent_registry.py       Registration, lookup, discovery, planner descriptions
+│   │   └── default_agents.py       The five registered agents
+│   ├── orchestrator/
+│   │   ├── single_agent.py         Stage 2 flow
+│   │   ├── multi_agent.py          Stage 3 coordinator
+│   │   ├── models.py               Stage 4 data classes
+│   │   ├── task_planner.py         Stage 4 planning, validation and safety passes
+│   │   ├── agent_router.py         Stage 4 routing
+│   │   ├── execution_engine.py     Stage 4 scheduling, time-outs, retries
+│   │   ├── result_aggregator.py    Stage 4 record checks and final payload
+│   │   ├── stage4_orchestrator.py  Stage 4 lifecycle
+│   │   └── stage4_factory.py       Stage 4 wiring
+│   └── monitoring/
+│       └── structured_logger.py    JSON Lines logger with redaction
+├── stages/                         Runnable entry points for stages 1-4 (CLI + Streamlit)
+├── tests/                          71 offline tests (fake LLM, mocked HTTP)
+├── logs/                           Run logs (ignored by Git except .gitkeep)
+├── pyproject.toml, uv.lock         Python 3.13, Streamlit
+├── .env.example
+└── LICENSE                         MIT
+```
 
-Live Stage 4 checks are separate from the deterministic test percentage. Earlier runs verified a large calculation, concurrent Chennai weather/research, solar Research → Data Analysis → Report, and a general direct answer. Varkala research selected Varkala Beach rather than the generic Kerala page. The latest Cochin trip run returned the Kochi tourist-attractions article, marked first-week-of-December weather as unsupported by the current-conditions tool, and omitted a budget total because no price source was available. It finished as `partial_failure`, returned a deterministic report with source links and explicit limitations, and did not add a Canada observation or invented prices. A previous Qwen plan used unresolved variables like `hotel_cost_per_day`; the planner now omits those calculator tasks. Malformed planner JSON gets one repair and, for recognizable travel requests, a limited rule-based fallback. The Streamlit server started at `127.0.0.1:8501` and returned `ok` from `/_stcore/health`. The browser page was not interactively exercised because the browser tool denied access to this local app origin.
+### Tests
 
-#### Problems addressed and remaining limitations
+```bash
+uv run python -m unittest discover -s tests -v
+```
 
-| Issue or limitation | Handling in Stage 4 | Still pending |
+| Test file | Covers |
+|---|---|
+| `test_qwen_client.py` | Reachability and model checks, chat requests, separate system message, empty prompts, unreachable runtime, incomplete responses |
+| `test_calculator_agent.py` | Precedence, bounded exponents, code-like input rejected, division by zero, complex results |
+| `test_stage2_orchestrator.py` | Calculator selection, direct path for general questions, tool failures passed through honestly, invalid plans rejected before execution |
+| `test_stage3_agents.py` | Each agent's inputs, aliases (Cochin/Kochin), refusal to forecast, climate-relevance check, dependency text selection, report requirements |
+| `test_stage3_tools.py` | Weather geocoding and country filtering, Wikipedia search, relevance ranking and errors (mocked HTTP) |
+| `test_stage3_coordinator.py` | Single, parallel and dependent execution; failure isolation and skipped dependents; unknown agents; plan repair; placeholder removal |
+| `test_stage4_registry.py` | Registration rules, duplicates, unknown names, discovery, default registry |
+| `test_stage4_planner.py` | Placeholder removal, invented-price removal, weather date windows, travel fallback, plan repair, direct answers |
+| `test_stage4_execution_and_logging.py` | Retry of transient errors, transitive ancestor results, partial dependencies for reports, log redaction, deterministic report output |
+
+Tests use a fake LLM and mocked HTTP, so they check orchestration logic, not model
+quality or live API availability.
+
+### Execution logs
+
+Stage 4 appends one JSON object per event to `logs/stage4.jsonl` (change it with
+`--log-file`). All events of one request share an `execution_id`:
+
+```text
+orchestrator.started → llm.request / llm.response (task_planning)
+  → [planning.task_omitted | planning.fallback_used | planning.failed]
+  → task.decomposition.completed → agent.selected (per task) | routing.rejected
+  → agent.execution_started → tool.invocation → [agent.retry] → agent.execution_completed
+  → [task.skipped] → results.aggregated
+  → response.rendered_from_report | llm.request / llm.response (final_response)
+  → execution.completed
+```
+
+Logs include prompts, system prompts, model replies and tool outputs. They are
+ignored by Git; read them before sharing.
+
+### Where to make changes
+
+| To... | Start in |
+|---|---|
+| Change the model connection | `src/llm/qwen_client.py` |
+| Change planner or answer instructions | `src/llm/prompts.py` |
+| Add an agent | a new class in `src/agents/`, a tool in `src/tools/`, an `AgentDefinition` in `src/registry/default_agents.py`, and a test |
+| Change plan validation or safety passes | `src/orchestrator/task_planner.py` |
+| Change concurrency, time-outs or retries | `src/orchestrator/execution_engine.py` or `create_stage4_orchestrator()` arguments |
+| Change the final answer or status rules | `src/orchestrator/stage4_orchestrator.py`, `result_aggregator.py` |
+| Change the UI or CLI | `stages/stage4/ui.py`, `stages/stage4/orchestrator.py` |
+
+## 10. Limitations
+
+### Planning and the model
+
+| # | Limitation | Why it matters |
 |---|---|---|
-| Qwen may return malformed JSON or invalid dependencies. | Validate before routing and request one correction; reject cycles and unknown task dependencies. Remove common model-written dependency placeholders such as `dependencies.research`, `${...}`, `[[RESEARCH_SUMMARY]]`, and `[research summary]`; Python injects the actual upstream result. | A second invalid response ends in a planning error; there is no schema-constrained decoding, and unrecognized placeholder styles may still need normalization. |
-| Qwen may name an agent that does not exist. | The router rejects it before any agent executes and gives the available agent list. | Plans are not automatically rewritten from the capability suggestions. |
-| Qwen may use the wrong input key or omit information required by an agent. | Research accepts topic, query, or location keys; reports need research but can run without text-analysis results; the registry can permit partial report dependencies. | Other agents still need their own required fields, and model plans can select an irrelevant but registered source. |
-| An ambiguous city may resolve to a different country. | The common Cochin alias is normalized to Kochi, India; geocoding accepts an ISO country filter and verifies the selected result. | Other ambiguous city names require a country hint or a future user clarification step. |
-| A current observation may be presented as a future forecast. | The current-weather agent rejects tasks with a requested date window; the planner attaches explicit travel windows when needed. | Forecast/climate normals and recommended travel dates are not implemented; the answer must identify this gap. |
-| A model may invent lodging prices and calculate a precise-looking trip total. | Calculator tasks are removed when they use unprovided numeric operands or unresolved variables such as `hotel_cost_per_day`; final reports state when no price source is configured. | There is no lodging/transport pricing API; a budget can be calculated only after numeric prices are supplied or sourced. |
-| Users may ask for hotel reviews, review sentiment, cheaper hotel areas, or current room prices. | The README and final response identify these as unsupported instead of treating a Wikipedia page or short phrase as review data. Data Analysis now prefers a successful research summary over a planner-written placeholder; explicit text analysis requires `analyze_provided_text=True`. | No hotel-search, booking, price-comparison, or review API is connected. The current Research Agent returns one Wikipedia summary and cannot compare ratings, review sentiment, or live accommodation prices. |
-| One prompt may mention multiple destinations and Qwen may merge them into one unsearchable query. | Common `Cochin`/`Kochin` spellings normalize to Kochi, and focused travel search is encouraged in the acceptance prompt. | Multiple destinations in one request are not reliably split into separate research tasks; test or ask about each destination separately. |
-| A tourism search can return a general tourism-industry overview instead of named attractions. | Search ranks up to ten Wikipedia results and the final report links the chosen source. | Search still returns a single article summary; Malaysia's “Tourism in Malaysia” result, for example, did not list specific attractions. A dedicated travel guide source is pending. |
-| A search may return a broad parent-region page or an irrelevant article. | Wikipedia search ranks up to ten candidates; climate queries are rejected when the selected summary contains no climate evidence; missing attractions searches are added for recognized trip requests. | The research tool still returns one selected article per query; the Kochi attractions article's summary is short and does not provide a complete attraction list. |
-| One tool may fail while other independent tasks can succeed. | Preserve independent work, mark dependent tasks skipped, aggregate partial results. | No durable resume/replay or operator approval checkpoints. |
-| Transient APIs can fail. | One bounded retry for known transient errors and per-agent timeout. | No exponential backoff, provider-specific retry policy, cancellation of already-running worker threads, or circuit breaker. |
-| Logs may include user prompts and tool outputs. | Local JSONL log and recursive masking of common credential patterns. | Logs are not encrypted, rotated, access controlled, or guaranteed to detect every possible secret format; review before sharing logs. |
-| UI sessions can run concurrently. | Streamlit caches shared stateless components; logger serializes file writes; each request gets a unique ID. | There is no user authentication, persistent conversation memory, job queue, or multi-user quota control. Bind only to a trusted local environment for this learning project. |
-| Research and weather data depend on public services. | Existing agents return source or observation details and explicit tool errors. | Wikipedia returns one page, weather is a modelled current estimate, and public APIs may change or be unavailable. |
-| The user plans a later final project pass. | Outstanding items are listed here so they can be revisited in that final pass. | Broader evaluations, stronger schemas, resumable execution, audit/log policy, and UI deployment hardening remain future work. |
+| P1 | **Plans vary between runs.** Qwen chooses tasks, inputs and dependencies; the same request can produce different plans. | Results are not reproducible. Always inspect the validated plan. |
+| P2 | **Validation checks structure, not intent.** A plan that is valid JSON but picks the wrong agent, or the wrong city, passes. | The system can do the wrong thing correctly. |
+| P3 | **One repair attempt only.** After two invalid replies the run stops with `planning_error` (or the narrow travel fallback). | Smaller models or vague requests fail more often. |
+| P4 | **Hand-tuned heuristics for travel requests.** The tourism research rule, weather-window detection, travel fallback and the Kochi/Cochin alias were written for the demo prompts used during development. They are English-only regexes. | Like any rule tuned on a few examples, they may not generalise and may misfire on other phrasings. |
+| P5 | **Number matching for the calculator guard is literal.** Operands must appear as written in the request. `2,000` in the text is read as `2` and `000`, so a plan using `2000` is dropped; derived values (for example a total of 4 people from "2 adults and 2 children") are rejected too. | Some legitimate calculations are omitted as "unsupported". |
+| P6 | **No conversation memory.** Each request is independent, in the CLI and the UI. | Follow-up questions ("and tomorrow?") lack context. |
+| P7 | **The final answer can still drift.** When there is no report, Qwen writes the answer; the prompt forbids facts absent from the records, but compliance is not verified. | Read the task records, not only the answer. |
+| P8 | **Prompt injection from tool output.** Wikipedia summaries are passed to the model unfiltered when it writes the final answer. | Crafted page text could steer the answer. |
 
-#### Stage 4 verification record
+### Agents and data sources
 
-- Deterministic suite: 71/71 tests passed (100%), including the Data Analysis input-priority and Cochin/Kochin alias regression tests.
-- Live Qwen and public API checks: calculation succeeded with `4,150,996.0`; independent Chennai weather and Wikipedia tasks both succeeded; solar analysis returned 113 words and 4 sentences; and a general question took the direct path. Varkala research selected Varkala Beach. The latest Cochin trip run returned a Kochi research summary and stated that future climate dates and a trip budget were unavailable from configured sources. The run was marked `partial_failure` because those sub-questions could not be supported.
-- UI service check: Streamlit 1.67.0 started at `127.0.0.1:8501` and `/_stcore/health` returned `ok`. Browser access to the local origin was denied by the browser tool, so the user-facing page still needs hands-on review.
+| # | Limitation | Why it matters |
+|---|---|---|
+| A1 | **Weather is current conditions only.** No forecast, history or climate averages; requests with dates are explicitly refused by the agent. | Trip planning for future dates cannot be answered. |
+| A2 | **Geocoding takes the first match** (or the first in the given country). | Ambiguous names (Paris, Texas vs Paris, France) can resolve to the wrong place without a `country_code`. |
+| A3 | **Research returns one Wikipedia summary.** No full article, no second source, no fact checking, English Wikipedia only. | Answers are as broad as one lead paragraph; detailed lists are often missing. |
+| A4 | **Data analysis is basic text statistics.** Word/sentence counts and top terms with a small stop-word list. No sentiment, no entities, no numbers. | It demonstrates dependency passing more than real analysis. |
+| A5 | **Report is a template.** It concatenates research summaries and analysis; it does not synthesise or compare sources. | Output is safe but plain. |
+| A6 | **No prices, bookings or reviews.** There is no hotel, flight, food or transport data source. | Budgets can only use numbers the user supplies. |
+| A7 | **Public APIs are external dependencies** with their own availability and rate limits; there is no caching. | Repeated runs re-fetch everything and can fail when a service is down. |
 
-**Stage status:** implementation, automated verification, live CLI checks, and Streamlit service smoke check are complete. The Streamlit page has not yet been exercised interactively in a browser; user hands-on review is the remaining check for this handoff.
+### Execution engine
 
-## E. API and External Resources
+| # | Limitation | Why it matters |
+|---|---|---|
+| E1 | **Time-outs do not kill work.** `asyncio.wait_for` stops waiting after 45 s, but the agent's worker thread keeps running until its own HTTP time-out. A retry can overlap the abandoned attempt. | Slow tools can still consume threads and network after "timing out". |
+| E2 | **Waves, not a full DAG scheduler.** A task starts only when a whole wave finishes, even if its own prerequisite finished early. | Some plans take longer than necessary. |
+| E3 | **Single process, in-memory.** No job queue, no persistence of runs, no resume after a crash. | Long or many concurrent runs are not supported. |
+| E4 | **Retries are message-based.** Whether an error is transient is decided by matching text such as "timed out" or "HTTP 503". | New error wording may not be retried, or may be retried needlessly. |
+| E5 | **Max 8 tasks per plan, 4 in parallel** (5 tasks in Stage 3). | Larger decompositions are rejected rather than split. |
 
-Stage 1 uses the local Ollama HTTP API described above. Stage 3 adds the Open-Meteo Geocoding and Forecast APIs plus the Wikimedia REST search and summary endpoints. Stage 4 adds Streamlit for the local browser UI; its installation and run instructions follow the official [Streamlit installation documentation](https://docs.streamlit.io/get-started/installation). The public weather and research integrations require internet access but no API keys for the described use. No implementation code was copied from external sources.
+### Operations and security
 
-## F. Technology and Framework Decisions
+| # | Limitation | Why it matters |
+|---|---|---|
+| O1 | **No authentication or multi-user isolation.** The Streamlit app shares one orchestrator and one log file. | Run it on `127.0.0.1` only. |
+| O2 | **Logs contain full prompts and outputs**, are not encrypted, and are never rotated or trimmed. Redaction only covers common credential patterns. | Personal data in requests ends up on disk; the file grows without limit. |
+| O3 | **No metrics or tracing back end.** Monitoring is a JSONL file. | Latency, error rates and costs must be computed by hand. |
+| O4 | **Python 3.13 only** (as pinned), and tested on macOS. | Other versions or platforms may need small changes. |
+| O5 | **Tests use fakes.** 71 tests cover the logic; there is no automated test against a live model or live APIs, and no evaluation of plan quality. | Model and API behaviour can change without any test failing. |
 
-The model, runtime, agent interface, and execution choices made across the four stages are recorded in their stage sections. The registry and central orchestration engine remain custom Python: this exposes the planning, routing, dependency handling, and failure path for learning and testing. Streamlit was chosen for a small local interface because it provides chat input and status components without requiring a separate frontend build. It is an optional presentation layer around the same orchestrator. No LangChain, LangGraph, CrewAI, or AutoGen dependency was introduced.
+## 11. Future work
 
-## G. Troubleshooting and Debugging Journal
+- An evaluation set of requests with expected plans, to measure planning accuracy
+  across models and prompts.
+- A true DAG scheduler that starts each task as soon as its own prerequisites finish.
+- Cancellable agents (async HTTP) so time-outs actually stop work.
+- Multi-source research, a forecast-capable weather agent, and caching of API calls.
+- Conversation memory with explicit, inspectable state.
+- Log rotation and an OpenTelemetry exporter.
 
-| Date | Issue | Investigation and root cause | Solution or status |
-|---|---|---|---|
-| 2026-11-19 | `uv python list` could not create a cache temporary file. | The default cache path was not writable from the execution sandbox. | Directed the inspection command to a temporary cache under `/private/tmp`; project setup uses its own workspace virtual environment. |
-| 2026-11-19 | Ollama API unavailable at `localhost:11434` in the first sandboxed inspection. | The local service was not reachable from that execution environment even though the Ollama CLI and Qwen model metadata exist. | Later live checks and the user's own Stage 1 run confirmed successful Qwen access. |
-| 2026-11-19 | A direct Python command failed to open a source file. | The file path had extra quote characters inside an already quoted shell argument, and the prompt was initially in a nested source folder. | Changed to the project root and invoked the executable stage by its relative path; the user then ran all six Stage 1 tests and interacted with Qwen successfully. |
-| 2026-11-19 | A mocked Stage 2 test failed on an overly specific phrase assertion. | The expected wording did not match the test fixture even though the direct-answer route worked. | Relaxed the assertion to check the general-answer concept; all tests passed. |
-| 2026-11-19 | Qwen returned natural language instead of planner JSON for a general question. | The local model did not always follow the structured-output request. | Added a direct-answer fallback for non-arithmetic requests and fail-closed behavior for likely calculations; verified both paths live. |
-| 2026-11-19 | The preliminary expected answer for the user's large Stage 2 calculation was wrong. | The expression `((18473 * 926) + (7315 ** 2) - 48291) / 17` had been mentally evaluated incorrectly before the calculator was run. | The agent output was `4,150,996.0`; recomputing the numerator gives `70,566,932`, and dividing by 17 confirms `4,150,996`. README records the verified output and correction. |
-| 2026-11-19 | Wikipedia returned an unrelated result for “interesting places in Chennai.” | The general phrase matched the Chennai Express article in the first search result. | Added tourism wording to the planner guidance and normalized the search to “tourist attractions in Chennai”; live retrieval then returned the Chennai tourist-attractions list. |
-| 2026-11-19 | The planner used `query` instead of `topic` for a Research Agent input. | The model selected a different but reasonable field name than the agent expected. | ResearchAgent now accepts either field and passes the text to the same research tool. |
-| 2026-11-19 | A multi-agent plan had malformed JSON and symbolic dependency paths. | Qwen occasionally emitted a malformed task list or wrote references such as `dependencies.research_summary` into literal inputs. | Added one repair attempt, plan validation, placeholder cleanup, and explicit structured dependency injection. The live sequential run completed Research → Data Analysis → Report. |
-| 2026-11-19 | Varkala attractions research returned a generic Kerala overview. | A single-result Wikipedia search selected a broad parent-region page for the phrase “best tourist places.” | Search now evaluates up to ten results and prefers page titles/descriptions matching the requested destination. The live rerun selected Varkala Beach; the source still provides only a short summary. |
-| 2026-11-19 | Research failed when Qwen used `location` instead of `topic`, and one report required an analysis task that was not necessary. | Agent input contracts were too narrow for natural planner variations and the report always required text statistics. | Research accepts `topic`, `query`, `search_term`, `location`, or `city`; Report can produce a sourced research-only report and consume successful transitive ancestors. |
-| 2026-11-19 | Weather for “Cochin” first resolved to Cochin, Canada. | The geocoder returned the first same-name match and the agent did not validate country context. | Normalize the common Cochin alias to Kochi, India; support Open-Meteo country-code filtering and validate the selected result. |
-| 2026-11-19 | Current weather was used as if it described the first week of December. | The configured weather tool only requests current observations; it does not compute forecasts or climatology. | Mark requested travel windows as unsupported by the current-conditions tool, show the limitation, and preserve the independently researched attraction report. Future forecasts and climate normals remain pending. |
-| 2026-11-19 | Qwen invented numeric lodging/transport assumptions and passed them to the calculator. | The calculator correctly evaluated arithmetic but could not know whether the operands reflected real prices. | Planner removes expressions with unprovided prices or unresolved variables; the final report states that a budget cannot be supported without sourced or user-supplied costs. |
-| 2026-11-19 | Final Qwen prose added attraction names that were absent from the selected source. | Prompt instructions alone did not reliably prevent unsupported details in the final rewrite. | When Report returns a report artifact, Stage 4 now displays that artifact and adds source links/known limitations deterministically instead of asking Qwen to rephrase it. |
-| 2026-11-19 | A trip request received malformed planner JSON even after one correction. | Local Qwen may not follow the requested schema consistently. | Added a narrow rule-based fallback for recognizable travel requests; unrelated malformed plans still fail safely. |
-| 2026-11-19 | A Malaysia trip plan asked Data Analysis to count “hotel reviews and cost data,” although that text came from Qwen and no reviews had been retrieved. | DataAnalysisAgent accepted any string in its `text` input before checking the successful research dependency. | It now analyzes a successful research summary by default when one is available. Callers must set `analyze_provided_text=True` to prioritize literal text. Added a regression test. |
-| 2026-11-19 | A Varkala/Kochi request generated a combined search that Wikipedia could not find; hotel research also failed. | The planner combined two destinations and sent current hotel-review requests to the Wikipedia-only research tool. | Documented the multi-destination and hotel/review-source limitations and added a five-agent capability-check prompt that uses one city and user-supplied calculator inputs. |
-| 2026-11-19 | A Malaysia search returned the broad “Tourism in Malaysia” article rather than an attraction list. | The current research integration retrieves one Wikipedia summary and has no dedicated travel-content provider. | Documented the result-quality limit; a travel guide source and broader article extraction remain future work. |
+## License
 
-## H. Final Project Summary
-
-The project now contains all four requested stages: local Qwen client; calculator-only orchestration; five reusable agents and dependency-aware coordination; and a registry-backed orchestration engine with CLI, logs, and Streamlit UI. The complete deterministic suite currently passes 71/71 tests (100%). Live service checks and remaining limitations are recorded above. The next project action is user review and hands-on testing; no later project stage is started here.
+Released under the [MIT License](LICENSE). Weather data comes from
+[Open-Meteo](https://open-meteo.com/) (free for non-commercial use) and research
+text from [Wikipedia](https://www.wikipedia.org/) (CC BY-SA); both remain under
+their own terms.

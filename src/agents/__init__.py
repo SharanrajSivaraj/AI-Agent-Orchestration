@@ -1,4 +1,8 @@
-"""Agent interfaces and the Stage 2 calculator specialization."""
+"""Specialized agents: the shared ``Agent`` contract and the five implementations.
+
+Each agent does one job and returns an ``AgentResult``. Agents never call the
+LLM; they call a local tool or a public API (see ``src/tools``).
+"""
 
 from .base_agent import Agent, AgentResult
 from .calculator_agent import CalculatorAgent

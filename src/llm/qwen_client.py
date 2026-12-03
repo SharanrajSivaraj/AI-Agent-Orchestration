@@ -1,8 +1,8 @@
 """Communicate with a locally served Qwen model through Ollama's HTTP API.
 
 This module keeps transport details out of stage scripts and future agents.
-It uses only Python's standard library, so the project does not need a second
-LLM framework or a separate API client dependency for this first stage.
+It uses only Python's standard library, so the project does not need an LLM
+framework or a separate API client dependency. Every stage (1-4) shares it.
 """
 
 from __future__ import annotations

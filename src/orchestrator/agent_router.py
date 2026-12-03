@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ..monitoring.structured_logger import StructuredLogger
 from ..registry import AgentRegistry, UnknownAgentError
-from .models import PlannedTask, RoutedPlan, RoutedTask, TaskPlan
+from .models import RoutedPlan, RoutedTask, TaskPlan
 
 
 class RoutingError(ValueError):

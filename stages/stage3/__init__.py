@@ -1,1 +1,1 @@
-"""Stage 3 will contain the independently executable multi-agent demo."""
+"""Stage 3 executable entry point: several agents run single, parallel, or in sequence."""

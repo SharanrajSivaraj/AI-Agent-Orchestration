@@ -38,7 +38,18 @@ class ExecutionEngine:
         self.max_retries_per_task = max_retries_per_task
 
     async def execute(self, plan: RoutedPlan, *, execution_id: str) -> tuple[TaskExecutionRecord, ...]:
-        """Run a task graph in dependency-ready waves and preserve every outcome."""
+        """Run a task graph in dependency-ready waves and preserve every outcome.
+
+        Each loop iteration is one "wave":
+
+        1. Skip every pending task whose prerequisite failed or was skipped
+           (unless its registry entry allows partial dependencies, as Report does).
+        2. Collect every pending task whose prerequisites have all finished.
+        3. Run that set concurrently, at most ``max_parallel_agents`` at once.
+
+        The loop ends when nothing is pending. Every task ends with exactly one
+        record: succeeded, failed, timed_out or skipped.
+        """
         pending = list(plan.tasks)
         records: dict[str, TaskExecutionRecord] = {}
         semaphore = asyncio.Semaphore(self.max_parallel_agents)
@@ -142,6 +153,9 @@ class ExecutionEngine:
                 try:
                     # The agent interface is synchronous because its tools use
                     # urllib. A worker thread lets other ready agents progress.
+                    # Note: on timeout, wait_for stops waiting but cannot kill
+                    # the worker thread; it finishes in the background and its
+                    # result is discarded. Tools have their own 15 s HTTP limit.
                     final_result = await asyncio.wait_for(
                         asyncio.to_thread(routed_task.definition.agent.run, task_input),
                         timeout=self.agent_timeout_seconds,

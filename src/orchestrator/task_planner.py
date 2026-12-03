@@ -1,4 +1,23 @@
-"""Create and validate structured task plans with the local Qwen model."""
+"""Create and validate structured task plans with the local Qwen model.
+
+The model only *proposes* a plan. Python then decides whether it is safe:
+
+1. ``_find_plan_object``   - pull the first JSON object with a ``tasks`` list
+                              out of the reply (tolerates code fences or prose).
+2. ``_validate_plan``      - task IDs, agent names, input objects, dependency
+                              lists, a maximum of 8 tasks, and no cycles.
+3. ``_sanitize_input``     - drop placeholder strings such as
+                              "dependencies.research"; real upstream results are
+                              injected by the execution engine instead.
+4. Guard rails for travel-style requests:
+   ``_ensure_tourism_research``, ``_attach_requested_weather_window``,
+   ``_remove_unsupported_calculations`` (no invented prices) and
+   ``_annotate_missing_trip_evidence`` add notes or tasks so the final answer
+   cannot claim data the run never retrieved.
+
+An invalid reply gets one repair attempt (the error is sent back to Qwen). If
+that also fails, a narrow rule-based travel fallback is tried before giving up.
+"""
 
 from __future__ import annotations
 
